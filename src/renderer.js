@@ -1,4 +1,3 @@
-const puppeteer = require('puppeteer-core');
 const fs = require('fs');
 const { startEncoder } = require('./encoder');
 const { startSandboxProxy, TEMPLATE_ORIGIN } = require('./sandbox-proxy');
@@ -44,6 +43,8 @@ async function launchBrowser(proxyUrl) {
     if (process.env[name]) env[name] = process.env[name];
   }
 
+  // puppeteer-core is an ES module, which Vercel's runtime refuses to load with require().
+  const { default: puppeteer } = await import('puppeteer-core');
   return puppeteer.launch({
     executablePath,
     env,
