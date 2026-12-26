@@ -3,6 +3,11 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const FORMATS = { mp4: 'video/mp4', webm: 'video/webm', gif: 'image/gif' };
+const ENCODERS = { mp4: 'libx264', webm: 'libvpx-vp9', gif: 'gif' };
+// GIF frames barely compress, so a long or large one is slow to make and too heavy to use.
+const GIF_LIMITS = { maxEdge: 960, maxFps: 25, maxDuration: 15 };
+
 let ffmpegPath = null;
 
 function findFfmpeg() {
@@ -25,58 +30,111 @@ function findFfmpeg() {
   return ffmpegPath;
 }
 
-/**
- * Starts FFmpeg reading JPEG frames from stdin, so frames never pile up on disk
- * (a 60 s / 60 fps render would not fit in the 500 MB /tmp of a Vercel Function).
- *
- * Returns { writeFrame, finish, kill }.
- */
-function startEncoder({ outputPath, fps, width, height, quality }) {
-  const high = quality === 'high';
-  const args = [
-    '-hide_banner', '-loglevel', 'error', '-y',
-    '-f', 'image2pipe', '-c:v', 'mjpeg', '-framerate', String(fps), '-i', 'pipe:0',
-    // Players assume BT.709 for HD video, while JPEG frames are BT.601 full range.
-    '-vf', `scale=${width}:${height}:flags=lanczos:in_color_matrix=bt601:out_color_matrix=bt709:in_range=pc:out_range=tv`,
-    '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
-    '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
-    '-crf', high ? '12' : '18',
-    '-preset', high ? 'medium' : 'ultrafast',
-    '-threads', '1', // keeps memory use low on small instances
-    '-movflags', '+faststart',
-    outputPath
-  ];
+let formats = null;
 
-  const child = spawn(findFfmpeg(), args, { stdio: ['pipe', 'ignore', 'pipe'] });
+/** The formats this FFmpeg build can write. MP4 is always listed: without it nothing here works. */
+function availableFormats() {
+  formats ||= new Promise((resolve) => {
+    let output = '';
+    const child = spawn(findFfmpeg(), ['-hide_banner', '-encoders'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    child.stdout.on('data', (chunk) => { output += chunk; });
+    child.on('error', () => resolve(['mp4']));
+    child.on('close', () => {
+      const names = output.split('\n').map((line) => line.trim().split(/\s+/)[1]);
+      resolve(Object.keys(FORMATS).filter((format) => format === 'mp4' || names.includes(ENCODERS[format])));
+    });
+  });
+  return formats;
+}
+
+/** Runs FFmpeg. Returns { child, exited }; `exited` rejects when it fails. */
+function runFfmpeg(args, stdin) {
+  const child = spawn(findFfmpeg(), ['-hide_banner', '-loglevel', 'error', '-y', ...args], { stdio: [stdin, 'ignore', 'pipe'] });
   let stderr = '';
   child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-2000); });
-  child.stdin.on('error', () => {}); // reported through the exit code
 
   const exited = new Promise((resolve, reject) => {
     child.on('error', (err) => reject(new Error(`FFmpeg could not start: ${err.message}`)));
     child.on('close', (code) => {
       if (code === 0) return resolve();
-      console.error('[FFmpeg]', stderr);
+      if (stderr) console.error('[FFmpeg]', stderr);
       reject(new Error('Video encoding failed.'));
     });
   });
-  exited.catch(() => {}); // handled by whoever awaits it below
+  exited.catch(() => {}); // handled by whoever awaits it
+  return { child, exited };
+}
+
+/**
+ * Starts FFmpeg reading frames from stdin (JPEG, or PNG for a transparent video), so frames never
+ * pile up on disk (a 60 s / 60 fps render would not fit in the 500 MB /tmp of a Vercel Function).
+ *
+ * Returns { writeFrame, finish, kill }.
+ */
+function startEncoder({ outputPath, fps, width, height, quality, format = 'mp4', transparent = false }) {
+  const high = quality === 'high';
+  const input = ['-f', 'image2pipe', '-c:v', transparent ? 'png' : 'mjpeg', '-framerate', String(fps), '-i', 'pipe:0'];
+  // Without the last two flags every colour comes out a little darker, and white is not quite white
+  const resize = `scale=${width}:${height}:flags=lanczos+accurate_rnd+full_chroma_int:in_color_matrix=bt601:in_range=pc`;
+  // Players assume BT.709 for HD video, while JPEG frames are BT.601 full range.
+  const toVideo = ['-vf', `${resize}:out_color_matrix=bt709:out_range=tv`];
+  const bt709 = ['-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv'];
+  const oneThread = ['-threads', '1']; // keeps memory use low on small instances
+
+  const frames = `${outputPath}.mkv`; // GIF only: a GIF needs its palette before the first frame is written
+  const output = {
+    mp4: [
+      ...toVideo, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', ...bt709,
+      '-crf', high ? '12' : '18',
+      '-preset', high ? 'medium' : 'ultrafast',
+      ...oneThread, '-movflags', '+faststart', outputPath
+    ],
+    webm: [
+      ...toVideo, '-c:v', 'libvpx-vp9', '-pix_fmt', transparent ? 'yuva420p' : 'yuv420p', ...bt709,
+      '-b:v', '0', '-crf', high ? '18' : '30',
+      '-deadline', 'realtime', '-cpu-used', high ? '5' : '8',
+      ...(transparent ? ['-auto-alt-ref', '0'] : []),
+      ...oneThread, outputPath
+    ],
+    gif: ['-c:v', 'copy', frames]
+  }[format];
+
+  let current = runFfmpeg([...input, ...output], 'pipe');
+  let killed = false;
+  const { stdin } = current.child;
+  stdin.on('error', () => {}); // reported through the exit code
+
+  async function makeGif() {
+    const palette = `${outputPath}.png`;
+    const steps = [
+      ['-i', frames, '-vf', `${resize},palettegen=stats_mode=diff`, palette],
+      ['-i', frames, '-i', palette, '-lavfi', `${resize}[v];[v][1:v]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle`,
+        '-loop', '0', outputPath]
+    ];
+    for (const args of steps) {
+      if (killed) return;
+      current = runFfmpeg([...oneThread, ...args], 'ignore');
+      await current.exited;
+    }
+  }
 
   return {
     async writeFrame(buffer) {
-      if (!child.stdin.write(buffer)) {
-        await Promise.race([new Promise((resolve) => child.stdin.once('drain', resolve)), exited]);
+      if (!stdin.write(buffer)) {
+        await Promise.race([new Promise((resolve) => stdin.once('drain', resolve)), current.exited]);
       }
     },
-    finish() {
-      child.stdin.end();
-      return exited;
+    async finish() {
+      stdin.end();
+      await current.exited;
+      if (format === 'gif') await makeGif();
     },
     kill() {
-      child.kill('SIGKILL');
-      return exited.catch(() => {});
+      killed = true;
+      current.child.kill('SIGKILL');
+      return current.exited.catch(() => {});
     }
   };
 }
 
-module.exports = { startEncoder };
+module.exports = { startEncoder, availableFormats, FORMATS, GIF_LIMITS };

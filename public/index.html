@@ -2,233 +2,255 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>HTML to MP4 Converter — High-Fidelity Local Video Renderer</title>
-  <meta name="description" content="Convert your dynamic HTML, CSS keyframes, and JavaScript animations into high-quality, frame-accurate MP4 videos locally. Free and unlimited.">
-  <!-- Google Fonts: Outfit & Space Grotesk -->
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>HTML to MP4: turn an animated web page into a video</title>
+  <meta name="description" content="Edit an animated HTML page, preview it frame by frame and render it to an MP4, WebM or GIF file. Works with CSS animations, transitions, canvas and GSAP.">
+  <meta name="theme-color" content="#0b0d17">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css">
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Outfit:wght@400;500;600&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <div class="glass-bg-container">
-    <div class="glow-orb glow-orb-1"></div>
-    <div class="glow-orb glow-orb-2"></div>
-  </div>
+  <svg hidden>
+    <symbol id="i-open" viewBox="0 0 24 24"><path d="M3 7.5V18a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-7l-2-3H5a2 2 0 0 0-2 2v1.5"/></symbol>
+    <symbol id="i-save" viewBox="0 0 24 24"><path d="M12 4v11m0 0 4.5-4.5M12 15l-4.5-4.5M4 20h16"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l11-6.5z" fill="currentColor" stroke-width="1.5"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8.5 5.5v13M15.5 5.5v13" stroke-width="3.5"/></symbol>
+    <symbol id="i-start" viewBox="0 0 24 24"><path d="M6 5.5v13"/><path d="M19 5.5v13L9.5 12z" fill="currentColor" stroke-width="1.5"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="m14.5 6-6 6 6 6"/></symbol>
+    <symbol id="i-forward" viewBox="0 0 24 24"><path d="m9.5 6 6 6-6 6"/></symbol>
+    <symbol id="i-guides" viewBox="0 0 24 24"><path d="M4 4h16v16H4zM8 8h8v8H8z"/></symbol>
+    <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 15V3.5m0 0L8 7.5m4-4 4 4M6 11H5v9.5h14V11h-1"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3A4.5 4.5 0 0 0 13 4.6l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3 3A4.5 4.5 0 0 0 11 19.4l1-1"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><path d="M4 5h16v14H4zM4 16l4.5-4.5L13 16l2.5-2.5L20 18"/><path d="M15.5 9h.01" stroke-width="2.5"/></symbol>
+    <symbol id="i-bin" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6.5 7l1 13h9l1-13"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-zip" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v5h5M10 3v2m0 2v2m0 2v2"/></symbol>
+  </svg>
 
-  <main class="app-container">
-    <header class="app-header">
-      <div class="logo-area">
-        <span class="logo-dot"></span>
-        <h1>HTML <span class="accent-text">to MP4</span></h1>
+  <header class="topbar">
+    <h1 class="brand"><img src="/favicon.svg" alt="" width="28" height="28">HTML to MP4</h1>
+    <p class="tagline">Turn an animated web page into a video file</p>
+    <p id="save-state" class="save-state" role="status"></p>
+    <button type="button" class="button share-link wide-only" hidden><svg class="icon"><use href="#i-link"/></svg>Share link</button>
+    <button type="button" class="button save-html wide-only" title="Save this page as an HTML file"><svg class="icon"><use href="#i-save"/></svg>Save HTML</button>
+    <button type="button" id="open-file" class="button">
+      <svg class="icon"><use href="#i-open"/></svg>Open file
+    </button>
+    <input type="file" id="file-input" accept=".html,.htm,.zip" hidden>
+  </header>
+
+  <main class="bench" id="bench" data-tab="templates" data-view="preview">
+    <section class="stage-area" aria-label="Preview and result">
+      <div class="stage-bar">
+        <div class="switch" role="tablist" aria-label="Stage">
+          <button type="button" role="tab" id="view-preview" data-view="preview" aria-controls="stage" aria-selected="true">Preview</button>
+          <button type="button" role="tab" id="view-video" data-view="video" aria-controls="stage" aria-selected="false" tabindex="-1">Video</button>
+        </div>
+        <p id="stage-size" class="stage-size preview-only"></p>
+        <button type="button" id="guides-toggle" class="icon-button preview-only" aria-pressed="false" aria-label="Safe area guides" title="Safe area guides">
+          <svg class="icon"><use href="#i-guides"/></svg>
+        </button>
       </div>
-      <p class="subtitle">Render local HTML animations, GSAP, and CSS transitions into frame-accurate, high-fidelity MP4 videos.</p>
-    </header>
 
-    <div class="app-content-grid">
-      <!-- Left Panel: Input & Config -->
-      <section class="panel config-panel">
-        <h2 class="panel-title">1. Configuration</h2>
-        
-        <form id="generator-form" class="config-form">
-          <!-- File upload dropzone -->
-          <div class="form-group">
-            <label class="form-label">Upload Template</label>
-            <div id="dropzone" class="upload-dropzone">
-              <input type="file" id="file-input" name="file" accept=".html,.htm,.zip" required>
-              <div class="dropzone-content">
-                <svg class="upload-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                  <polyline points="17 8 12 3 7 8"></polyline>
-                  <line x1="12" y1="3" x2="12" y2="15"></line>
-                </svg>
-                <p class="dropzone-text-primary">Drag & drop HTML or ZIP file here</p>
-                <p class="dropzone-text-secondary">ZIP archives should contain an index.html file</p>
-              </div>
-            </div>
-            <div id="file-details" class="file-details hidden">
-              <span class="file-name" id="file-name-text">filename.html</span>
-              <span class="file-size" id="file-size-text">0 KB</span>
-              <button type="button" id="remove-file-btn" class="btn-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
-              </button>
-            </div>
+      <div id="stage" class="stage">
+        <div id="frame" class="frame empty preview-only">
+          <div id="guides" class="guides" hidden></div>
+        </div>
+        <div id="stage-note" class="stage-note preview-only" hidden></div>
+        <div id="player" class="player video-only"></div>
+      </div>
+
+      <div id="transport" class="transport preview-only">
+        <div class="transport-buttons">
+          <button type="button" id="to-start" class="icon-button" aria-label="Back to the start" title="Back to the start"><svg class="icon"><use href="#i-start"/></svg></button>
+          <button type="button" id="step-back" class="icon-button" aria-label="Previous frame" title="Previous frame"><svg class="icon"><use href="#i-back"/></svg></button>
+          <button type="button" id="play" class="icon-button play" aria-label="Play" title="Play or pause (Space)"><svg class="icon"><use href="#i-play"/></svg></button>
+          <button type="button" id="step-forward" class="icon-button" aria-label="Next frame" title="Next frame"><svg class="icon"><use href="#i-forward"/></svg></button>
+          <p class="timecode"><span id="time">00:00.00</span> <span class="wide-only">Frame </span><span id="frame-number">1</span> / <span id="frame-total">1</span></p>
+        </div>
+        <div class="ruler">
+          <div id="ruler-marks" class="ruler-marks" aria-hidden="true"></div>
+          <input type="range" id="scrubber" min="0" max="0" value="0" aria-label="Position in the video">
+        </div>
+      </div>
+
+      <div id="result" class="result video-only"></div>
+      <ul id="problems" class="problems preview-only" aria-live="polite"></ul>
+    </section>
+
+    <section class="source" aria-label="Project">
+      <div class="tabs" role="tablist" aria-label="Project">
+        <button type="button" role="tab" id="tab-templates" data-tab="templates" aria-controls="panel-templates" aria-selected="true">Templates</button>
+        <button type="button" role="tab" id="tab-edit" data-tab="edit" aria-controls="panel-edit" aria-selected="false" tabindex="-1">Edit</button>
+        <button type="button" role="tab" id="tab-code" data-tab="code" aria-controls="panel-code" aria-selected="false" tabindex="-1">Code</button>
+        <button type="button" role="tab" id="tab-export" data-tab="export" aria-controls="panel-export" aria-selected="false" tabindex="-1">Export</button>
+      </div>
+
+      <div role="tabpanel" id="panel-templates" class="panel" aria-labelledby="tab-templates">
+        <form id="ai-create" class="ai-box" hidden>
+          <label for="ai-create-prompt">Make it with AI</label>
+          <textarea id="ai-create-prompt" rows="3" maxlength="500" placeholder="A paper plane loops across a pink sky, then the words Good morning land in the middle" required></textarea>
+          <div class="ai-foot">
+            <p>Your description goes to an AI service. Leave out private details.</p>
+            <button type="submit" class="button">Make page</button>
           </div>
-
-          <!-- Video settings -->
-          <div class="form-row">
-            <div class="form-group col-12">
-              <label for="resolution-preset" class="form-label">Resolution Preset</label>
-              <select id="resolution-preset" class="form-select">
-                <option value="1920x1080" selected>1080p Landscape (1920 × 1080)</option>
-                <option value="1080x1920">1080p Vertical / Shorts (1080 × 1920)</option>
-                <option value="1280x720">720p Landscape (1280 × 720)</option>
-                <option value="1080x1080">Square (1080 × 1080)</option>
-                <option value="custom">Custom Dimensions</option>
-              </select>
-            </div>
-          </div>
-
-          <!-- Layout Simulation Mode (Desktop / Mobile) -->
-          <div class="form-row">
-            <div class="form-group col-12">
-              <label for="device-mode" class="form-label">Layout Mode</label>
-              <select id="device-mode" class="form-select">
-                <option value="desktop" selected>Desktop Layout (Default)</option>
-                <option value="mobile">Mobile Layout (Emulated Viewport)</option>
-              </select>
-            </div>
-          </div>
-
-          <!-- Render Speed / Quality -->
-          <div class="form-row">
-            <div class="form-group col-12">
-              <label for="render-quality" class="form-label">Render Speed / Quality</label>
-              <select id="render-quality" class="form-select">
-                <option value="fast" selected>Fast (0.7x scale rendering, scaled up via FFmpeg) — 2x Faster!</option>
-                <option value="high">High Quality (Native resolution rendering)</option>
-              </select>
-            </div>
-          </div>
-
-          <!-- Hide CSS Elements -->
-          <div class="form-row">
-            <div class="form-group col-12">
-              <label for="hide-selectors" class="form-label">Hide Playback Controls / Elements (Optional)</label>
-              <input type="text" id="hide-selectors" class="form-input" placeholder="e.g. .control-bar, .playbar, .controls" value=".control-bar, .controls, .playbar, .playback-controls, .gsap-devtools, .bannerify-controls, .bannerify-playbar, [class*=&quot;control-bar&quot;], [class*=&quot;playbar&quot;]">
-              <p class="dropzone-text-secondary" style="margin-top: 2px;">Specify CSS selectors (comma-separated) to hide unwanted control bars or preview elements from the final video.</p>
-            </div>
-          </div>
-
-          <!-- Custom dimensions inputs (hidden by default) -->
-          <div id="custom-resolution-group" class="form-row custom-res-row hidden">
-            <div class="form-group col-6">
-              <label for="custom-width" class="form-label-sub">Width (px)</label>
-              <input type="number" id="custom-width" class="form-input" min="128" max="3840" value="1920">
-            </div>
-            <div class="form-group col-6">
-              <label for="custom-height" class="form-label-sub">Height (px)</label>
-              <input type="number" id="custom-height" class="form-input" min="128" max="3840" value="1080">
-            </div>
-          </div>
-
-          <div class="form-row">
-            <!-- Duration Settings -->
-            <div class="form-group col-12">
-              <div class="label-with-value">
-                <label for="duration-slider" class="form-label">Duration</label>
-                <span id="duration-val" class="badge-value">5.0s</span>
-              </div>
-              <input type="range" id="duration-slider" class="form-slider" min="1" max="60" step="0.5" value="5">
-              <div class="slider-ticks">
-                <span>1s</span>
-                <span>15s</span>
-                <span>30s</span>
-                <span>45s</span>
-                <span>60s</span>
-              </div>
-            </div>
-          </div>
-
-          <div class="form-row">
-            <!-- FPS Selector -->
-            <div class="form-group col-12">
-              <label class="form-label">Frame Rate (FPS)</label>
-              <div class="fps-selector" role="radiogroup" aria-label="FPS selector">
-                <input type="radio" id="fps-24" name="fps" value="24" class="hidden-radio">
-                <label for="fps-24" class="fps-btn">24</label>
-
-                <input type="radio" id="fps-30" name="fps" value="30" class="hidden-radio" checked>
-                <label for="fps-30" class="fps-btn">30</label>
-
-                <input type="radio" id="fps-60" name="fps" value="60" class="hidden-radio">
-                <label for="fps-60" class="fps-btn">60</label>
-              </div>
-            </div>
-          </div>
-
-          <button type="submit" id="submit-btn" class="btn-primary">
-            <span>Render Video</span>
-            <svg class="btn-icon-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <polygon points="5 3 19 12 5 21 5 3"></polygon>
-            </svg>
-          </button>
+          <p class="form-error" role="alert"></p>
         </form>
-      </section>
+        <p class="lead">Start with a template, or open your own HTML or ZIP file. The preview runs on the renderer's clock, so what you see here is what gets filmed.</p>
+        <ul id="templates" class="templates"></ul>
+      </div>
 
-      <!-- Right Panel: Status & Player -->
-      <section class="panel status-panel">
-        <h2 class="panel-title">2. Processing & Preview</h2>
-
-        <!-- Empty state placeholder -->
-        <div id="preview-placeholder" class="preview-placeholder">
-          <div class="placeholder-icon-wrapper">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"></rect>
-              <line x1="7" y1="2" x2="7" y2="22"></line>
-              <line x1="17" y1="2" x2="17" y2="22"></line>
-              <line x1="2" y1="12" x2="22" y2="12"></line>
-              <line x1="2" y1="7" x2="7" y2="7"></line>
-              <line x1="2" y1="17" x2="7" y2="17"></line>
-              <line x1="17" y1="17" x2="22" y2="17"></line>
-              <line x1="17" y1="7" x2="22" y2="7"></line>
-            </svg>
+      <div role="tabpanel" id="panel-edit" class="panel" aria-labelledby="tab-edit">
+        <form id="ai-change" class="ai-box" hidden>
+          <label for="ai-change-prompt">Change it with AI</label>
+          <textarea id="ai-change-prompt" rows="2" maxlength="500" placeholder="Make the headline bounce and use warmer colours" required></textarea>
+          <div class="ai-foot">
+            <p>Your instruction and the page's code go to an AI service. Emails, phone numbers and name fields are hidden first.</p>
+            <button type="submit" class="button">Change page</button>
           </div>
-          <p class="placeholder-text-primary">Awaiting render initialization</p>
-          <p class="placeholder-text-secondary">Configure settings and upload a template file to begin generating your MP4 video.</p>
+          <p class="form-error" role="alert"></p>
+        </form>
+        <div id="fields"></div>
+      </div>
+
+      <div role="tabpanel" id="panel-code" class="panel code-panel" aria-labelledby="tab-code">
+        <div id="code-editor" class="code-editor">
+          <pre aria-hidden="true"></pre>
+          <textarea aria-label="HTML code" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="soft"></textarea>
+        </div>
+        <p id="code-empty" class="empty" hidden></p>
+      </div>
+    </section>
+
+    <section id="panel-export" class="export" aria-label="Export settings">
+      <form id="settings" class="settings" autocomplete="off">
+        <h2>Export</h2>
+
+        <fieldset>
+          <legend>Format</legend>
+          <div class="choices">
+            <label><input type="radio" name="format" value="mp4" checked><span>MP4</span></label>
+            <label><input type="radio" name="format" value="webm"><span>WebM</span></label>
+            <label><input type="radio" name="format" value="gif"><span>GIF</span></label>
+          </div>
+          <p class="hint" id="format-hint"></p>
+          <label class="check" id="transparent-row"><input type="checkbox" name="transparent"><span>Transparent background<small>Shows in Chrome, Edge, Firefox and OBS, but not in Safari.</small></span></label>
+        </fieldset>
+
+        <fieldset>
+          <legend>Shape</legend>
+          <div class="choices shapes">
+            <label><input type="radio" name="shape" value="landscape" checked><span><i style="aspect-ratio: 16/9"></i>16:9</span></label>
+            <label><input type="radio" name="shape" value="vertical"><span><i style="aspect-ratio: 9/16"></i>9:16</span></label>
+            <label><input type="radio" name="shape" value="square"><span><i style="aspect-ratio: 1"></i>1:1</span></label>
+            <label><input type="radio" name="shape" value="portrait"><span><i style="aspect-ratio: 4/5"></i>4:5</span></label>
+            <label><input type="radio" name="shape" value="custom"><span><i class="dashed"></i>Custom</span></label>
+          </div>
+          <p class="hint" id="shape-hint"></p>
+        </fieldset>
+
+        <fieldset id="size-row">
+          <legend>Size</legend>
+          <div class="choices" id="sizes"></div>
+        </fieldset>
+        <div id="custom-size" class="pair" hidden>
+          <label class="field">Width, px<input type="number" name="customWidth" inputmode="numeric" min="128" max="3840" value="1920"></label>
+          <label class="field">Height, px<input type="number" name="customHeight" inputmode="numeric" min="128" max="3840" value="1080"></label>
         </div>
 
-        <!-- Live generation progress container -->
-        <div id="progress-container" class="progress-container hidden">
-          <div class="progress-header">
-            <span id="progress-status" class="progress-status">Rendering frame sequence...</span>
-            <span id="progress-percent-text" class="progress-percent-value">0%</span>
+        <div class="field">
+          <label for="duration">Length, seconds</label>
+          <div class="length">
+            <input type="range" id="duration-slider" min="1" max="60" step="0.5" value="6" aria-label="Length, seconds">
+            <input type="number" id="duration" name="duration" inputmode="decimal" min="0.5" max="60" step="0.5" value="6">
           </div>
-          <div class="progress-bar-track">
-            <div id="progress-bar-fill" class="progress-bar-fill" style="width: 0%;"></div>
+        </div>
+
+        <fieldset>
+          <legend>Frames per second</legend>
+          <div class="choices" id="rates"></div>
+        </fieldset>
+
+        <fieldset>
+          <legend>Quality</legend>
+          <div class="choices">
+            <label><input type="radio" name="quality" value="fast" checked><span>Fast</span></label>
+            <label><input type="radio" name="quality" value="high"><span>High</span></label>
           </div>
-          
-          <div class="console-wrapper">
-            <div class="console-header">
-              <span class="console-title">Console Output</span>
-              <span class="console-pulse"></span>
+          <p class="hint" id="quality-hint"></p>
+        </fieldset>
+
+        <label class="field">File name<input type="text" name="name" maxlength="80" value="video"></label>
+
+        <details>
+          <summary>More options</summary>
+          <fieldset>
+            <legend>Page layout</legend>
+            <div class="choices">
+              <label><input type="radio" name="deviceMode" value="desktop" checked><span>Desktop</span></label>
+              <label><input type="radio" name="deviceMode" value="mobile"><span>Phone</span></label>
             </div>
-            <div id="console-log" class="console-log">
-              <!-- Logs append here -->
-            </div>
-          </div>
-        </div>
+            <p class="hint">Phone shows the page the way a small touch screen would, enlarged to the video size.</p>
+          </fieldset>
+          <label class="field">Hide these elements<input type="text" name="hideSelectors" maxlength="2000" spellcheck="false" autocapitalize="off"></label>
+          <p class="hint">CSS selectors, separated by commas. Playback bars from animation tools are listed already.</p>
+        </details>
 
-        <!-- Video Player preview (shown when job succeeds) -->
-        <div id="video-preview-container" class="video-preview-container hidden">
-          <div class="player-wrapper">
-            <video id="preview-player" autoplay loop muted playsinline preload="auto">
-              Your browser does not support the video tag.
-            </video>
-          </div>
-
-          <div class="action-buttons-group">
-            <a id="download-btn" download class="btn-success">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                <polyline points="7 10 12 15 17 10"></polyline>
-                <line x1="12" y1="15" x2="12" y2="3"></line>
-              </svg>
-              <span>Download MP4</span>
-            </a>
-            <button type="button" id="reset-btn" class="btn-secondary">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"></path>
-              </svg>
-              <span>Render Another</span>
-            </button>
-          </div>
+        <div class="project-actions">
+          <button type="button" class="button share-link" hidden><svg class="icon"><use href="#i-link"/></svg>Share link</button>
+          <button type="button" class="button save-html"><svg class="icon"><use href="#i-save"/></svg>Save HTML</button>
         </div>
-      </section>
-    </div>
+      </form>
+    </section>
+
+    <section class="render" aria-label="Render">
+      <div id="render-idle">
+        <p id="estimate" class="estimate"></p>
+        <div id="limit-warning" class="limit-warning" hidden></div>
+        <button type="button" id="render-button" class="button primary">Render video</button>
+      </div>
+      <div id="render-busy" hidden>
+        <div class="busy-text"><p id="render-status" role="status">Uploading</p><p id="render-percent">0%</p></div>
+        <progress id="render-progress" max="100" value="0" aria-label="Render progress"></progress>
+        <button type="button" id="cancel-button" class="button">Cancel</button>
+      </div>
+    </section>
   </main>
 
-  <script src="app.js"></script>
+  <dialog id="key-dialog" aria-labelledby="key-title">
+    <form id="key-form" class="dialog-body">
+      <h2 id="key-title">Rendering needs an access key</h2>
+      <p>Every render uses a small shared server, so its owner hands out the key. Editing, the preview and the sample videos work without one.</p>
+      <label class="field">Access key<input type="password" id="key-input" autocomplete="off" required></label>
+      <p id="key-error" class="form-error" role="alert"></p>
+      <div class="dialog-buttons">
+        <button type="button" id="key-sample" class="button">Play a sample video</button>
+        <button type="submit" class="button primary">Use key</button>
+      </div>
+      <button type="button" class="icon-button dialog-close" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
+    </form>
+  </dialog>
+
+  <dialog id="share-dialog" aria-labelledby="share-title">
+    <div class="dialog-body">
+      <h2 id="share-title">Share this page</h2>
+      <p>Anyone with the link can open the page, read its code and make a copy. The link works for 180 days and cannot be deleted before that, so leave private details out.</p>
+      <label class="field" id="share-result" hidden>Link<input type="text" id="share-url" readonly></label>
+      <p id="share-error" class="form-error" role="alert"></p>
+      <div class="dialog-buttons">
+        <button type="button" id="share-create" class="button primary">Create link</button>
+        <button type="button" id="share-copy" class="button primary" hidden>Copy link</button>
+      </div>
+      <button type="button" class="icon-button dialog-close" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+  <div id="drop-target" class="drop-target" hidden><p>Drop an HTML or ZIP file to open it</p></div>
+  <noscript><p class="noscript">This editor needs JavaScript.</p></noscript>
 </body>
 </html>

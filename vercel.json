@@ -6,6 +6,7 @@
   "functions": {
     "api/index.js": {
       "maxDuration": 300,
+      "supportsCancellation": true,
       "includeFiles": "node_modules/{@sparticuz/chromium/bin,@ffmpeg-installer/linux-x64}/**"
     }
   },

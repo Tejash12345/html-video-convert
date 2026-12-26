@@ -67,30 +67,29 @@ async function launchBrowser(proxyUrl) {
 }
 
 function viewportFor({ width, height, deviceMode, quality }) {
-  // "fast" renders at 0.7x and lets FFmpeg scale the frames up
+  // "fast" draws 0.7x the pixels and lets FFmpeg scale the frames up. The page is laid out at the
+  // same size either way, so both qualities (and the preview in public/) show the same picture.
   const scale = quality === 'fast' ? 0.7 : 1;
-  const w = Math.round(width * scale);
-  const h = Math.round(height * scale);
-  if (deviceMode !== 'mobile') return { width: w, height: h, deviceScaleFactor: 1 };
-  const cssWidth = h > w ? 360 : 640;
+  if (deviceMode !== 'mobile') return { width, height, deviceScaleFactor: scale };
+  const cssWidth = height > width ? 360 : 640;
   return {
     width: cssWidth,
-    height: Math.round(cssWidth * (h / w)),
-    deviceScaleFactor: w / cssWidth,
+    height: Math.round(cssWidth * (height / width)),
+    deviceScaleFactor: (width * scale) / cssWidth,
     isMobile: true,
     hasTouch: true
   };
 }
 
 /**
- * Renders a template (see template.js) to an MP4 file, one frame at a time.
+ * Renders a template (see template.js) to a video file, one frame at a time.
  *
- * settings: { width, height, duration, fps, deviceMode, quality, hideSelectors }
+ * settings: { width, height, duration, fps, deviceMode, quality, hideSelectors, format, transparent }
  * deadline: Date.now() value after which the render is abandoned
  * signal: AbortSignal that stops the render, e.g. when the client goes away
  */
 async function renderVideo({ template, settings, outputPath, deadline, signal, onProgress }) {
-  const { width, height, duration, fps, deviceMode, quality, hideSelectors } = settings;
+  const { width, height, duration, fps, deviceMode, quality, hideSelectors, format, transparent } = settings;
   const tooSlow = (detail) => new Error(
     `This render does not fit in the time limit${detail}. Try a shorter duration, fewer FPS, a smaller resolution or Fast quality.`
   );
@@ -149,14 +148,22 @@ async function renderVideo({ template, settings, outputPath, deadline, signal, o
     ]);
     await new Promise((resolve) => setTimeout(resolve, 300));
 
-    encoder = startEncoder({ outputPath, fps, width, height, quality });
+    if (transparent) {
+      const client = await page.createCDPSession();
+      await client.send('Emulation.setDefaultBackgroundColorOverride', { color: { r: 0, g: 0, b: 0, a: 0 } });
+    }
+    const shot = transparent
+      ? { type: 'png', optimizeForSpeed: true } // JPEG has no transparency
+      : { type: 'jpeg', quality: quality === 'high' ? 95 : 80, optimizeForSpeed: true };
+
+    encoder = startEncoder({ outputPath, fps, width, height, quality, format, transparent });
     const totalFrames = Math.max(1, Math.round(duration * fps));
     const startedAt = Date.now();
 
     for (let frame = 1; frame <= totalFrames; frame++) {
       check();
       await page.evaluate((ms) => window.__advanceTime__(ms), frame === 1 ? 0 : 1000 / fps);
-      const image = await page.screenshot({ type: 'jpeg', quality: quality === 'high' ? 95 : 80, optimizeForSpeed: true });
+      const image = await page.screenshot(shot);
       await encoder.writeFrame(image);
 
       const elapsed = Date.now() - startedAt;
@@ -165,10 +172,14 @@ async function renderVideo({ template, settings, outputPath, deadline, signal, o
       if (elapsed > 15000 && startedAt + needed > deadline + 0.15 * needed) {
         throw tooSlow(` (it needs about ${Math.round(needed / 1000)} s)`);
       }
-      onProgress(8 + Math.round((frame / totalFrames) * 88), `Rendered frame ${frame}/${totalFrames}`);
+      onProgress(8 + Math.round((frame / totalFrames) * 88), `Rendered frame ${frame}/${totalFrames}`, {
+        frame,
+        totalFrames,
+        secondsLeft: frame < 5 ? null : Math.ceil((needed - elapsed) / 1000)
+      });
     }
 
-    onProgress(97, 'Finishing video...');
+    onProgress(97, format === 'gif' ? 'Choosing colours for the GIF...' : 'Finishing video...');
     await encoder.finish();
     encoder = null;
     check();
@@ -187,4 +198,4 @@ async function renderVideo({ template, settings, outputPath, deadline, signal, o
   }
 }
 
-module.exports = { renderVideo };
+module.exports = { renderVideo, viewportFor };
