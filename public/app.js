@@ -26,12 +26,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const videoPreviewContainer = document.getElementById('video-preview-container');
   const previewPlayer = document.getElementById('preview-player');
-  const previewSource = document.getElementById('preview-source');
   const downloadBtn = document.getElementById('download-btn');
   const resetBtn = document.getElementById('reset-btn');
 
   let selectedFile = null;
-  let eventSource = null;
+  let videoUrl = null;
+  let maxUploadMb = 50;
+
+  fetch('/api/health')
+    .then((res) => res.json())
+    .then((info) => { maxUploadMb = info.maxUploadMb || maxUploadMb; })
+    .catch(() => {});
 
   // 1. Drag & Drop Handlers
   ['dragenter', 'dragover'].forEach(eventName => {
@@ -64,7 +69,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function handleFileSelection(file) {
     const ext = file.name.split('.').pop().toLowerCase();
-    if (ext !== 'html' && ext !== 'zip') {
+    if (!['html', 'htm', 'zip'].includes(ext)) {
       alert('Only .html and .zip files are supported.');
       return;
     }
@@ -163,109 +168,103 @@ document.addEventListener('DOMContentLoaded', () => {
     formData.append('hideSelectors', hideSelectors);
 
     try {
+      if (selectedFile.size > maxUploadMb * 1024 * 1024) {
+        throw new Error(`The file is too large. The limit is ${maxUploadMb} MB.`);
+      }
       writeLog(`Uploading ${selectedFile.name} (${formatBytes(selectedFile.size)})...`, 'info');
       writeLog(`Target resolution: ${width}x${height} @ ${fps}fps, Duration: ${duration}s`, 'accent');
 
-      const response = await fetch('/api/generate', {
-        method: 'POST',
-        body: formData
-      });
-
-      if (!response.ok) {
-        const errData = await response.json();
-        throw new Error(errData.error || 'Failed to start video rendering.');
-      }
-
-      const { jobId } = await response.json();
-      writeLog(`Upload success. Job registered: ${jobId}`, 'success');
-
-      // Start EventSource connection
-      listenToProgress(jobId);
+      const response = await postRender(formData);
+      const video = await readRenderStream(response);
+      showVideo(video, selectedFile ? selectedFile.name : 'video');
     } catch (err) {
       writeLog(`Error: ${err.message}`, 'error');
       progressStatus.textContent = 'Failed to generate video.';
+    } finally {
       submitBtn.disabled = false;
       submitBtn.querySelector('span').textContent = 'Render Video';
     }
   });
 
-  // 5. SSE progress listener
-  function listenToProgress(jobId) {
-    if (eventSource) {
-      eventSource.close();
+  // 5. Rendering request. Progress and the finished video arrive on the same response.
+  async function postRender(formData) {
+    for (;;) {
+      const headers = {};
+      const key = sessionStorage.getItem('accessKey');
+      if (key) headers['X-Access-Key'] = key;
+      const response = await fetch('/api/generate', { method: 'POST', body: formData, headers });
+      if (response.ok) return response;
+
+      if (response.status === 401) {
+        sessionStorage.removeItem('accessKey');
+        const entered = window.prompt(key ? 'That access key was not accepted. Try again:' : 'Enter the access key to render videos:');
+        if (entered) {
+          sessionStorage.setItem('accessKey', entered.trim());
+          continue;
+        }
+      }
+      // Errors from the hosting platform are not JSON
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.error || `The server answered with an error (${response.status}).`);
     }
+  }
 
-    eventSource = new EventSource(`/api/progress/${jobId}`);
+  async function readRenderStream(response) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let pending = new Uint8Array(0);
 
-    eventSource.onmessage = (event) => {
-      const data = JSON.parse(event.data);
-
-      if (data.type === 'progress') {
-        const { percent, message } = data;
-        progressBarFill.style.width = `${percent}%`;
-        progressPercentText.textContent = `${percent}%`;
-        progressStatus.textContent = message;
-
-        let type = 'info';
-        if (message.includes('success') || message.includes('complete')) type = 'success';
-        else if (message.includes('Compiler') || message.includes('FFmpeg')) type = 'accent';
-
-        writeLog(message, type);
+    for (;;) {
+      const newline = pending.indexOf(10);
+      if (newline === -1) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error('The connection closed before the video was finished.');
+        const joined = new Uint8Array(pending.length + value.length);
+        joined.set(pending);
+        joined.set(value, pending.length);
+        pending = joined;
+        continue;
       }
-      else if (data.type === 'done') {
-        const { videoUrl } = data;
-        writeLog(`Success! Video rendered successfully. File available at ${videoUrl}`, 'success');
 
-        progressBarFill.style.width = '100%';
-        progressPercentText.textContent = '100%';
-        progressStatus.textContent = 'Completed!';
-
-        eventSource.close();
-
-        // Update and show success state with loop preview
-        setTimeout(() => {
-          if (previewPlayer) {
-            previewPlayer.src = videoUrl;
-            previewPlayer.load();
-            previewPlayer.play().catch(e => console.log('Autoplay play blocked or interrupted:', e));
-          }
-          downloadBtn.href = `/api/download/${jobId}.mp4`;
-
-          progressContainer.classList.add('hidden');
-          videoPreviewContainer.classList.remove('hidden');
-
-          // Automatically trigger download
-          writeLog('Triggering automatic download...', 'info');
-          downloadBtn.click();
-
-          submitBtn.disabled = false;
-          submitBtn.querySelector('span').textContent = 'Render Video';
-        }, 800);
+      const data = JSON.parse(decoder.decode(pending.subarray(0, newline)));
+      pending = pending.slice(newline + 1);
+      if (data.type === 'error') throw new Error(data.message);
+      if (data.type === 'progress') updateProgress(data.percent, data.message);
+      if (data.type === 'done') {
+        updateProgress(98, `Downloading video (${formatBytes(data.size)})...`);
+        const chunks = [pending];
+        let received = pending.length;
+        while (received < data.size) {
+          const { done, value } = await reader.read();
+          if (done) throw new Error('The connection closed before the video was fully downloaded.');
+          chunks.push(value);
+          received += value.length;
+        }
+        return new Blob(chunks, { type: 'video/mp4' });
       }
-      else if (data.type === 'error') {
-        const { message } = data;
-        writeLog(`FATAL ERROR: ${message}`, 'error');
-        progressStatus.textContent = 'Generation failed.';
+    }
+  }
 
-        eventSource.close();
-        submitBtn.disabled = false;
-        submitBtn.querySelector('span').textContent = 'Render Video';
-      }
-    };
+  function updateProgress(percent, message) {
+    progressBarFill.style.width = `${percent}%`;
+    progressPercentText.textContent = `${percent}%`;
+    progressStatus.textContent = message;
+    writeLog(message, 'info');
+  }
 
-    eventSource.onerror = (err) => {
-      if (eventSource.readyState === EventSource.CLOSED) {
-        console.error('EventSource connection closed:', err);
-        writeLog('EventSource connection closed.', 'error');
-        eventSource.close();
-        submitBtn.disabled = false;
-        submitBtn.querySelector('span').textContent = 'Render Video';
-      } else {
-        // EventSource is automatically attempting to reconnect in background
-        console.warn('EventSource connection lost. Reconnecting...');
-        writeLog('Connection lost. Reconnecting to progress stream...', 'info');
-      }
-    };
+  function showVideo(video, sourceName) {
+    if (videoUrl) URL.revokeObjectURL(videoUrl);
+    videoUrl = URL.createObjectURL(video);
+    updateProgress(100, 'Completed!');
+
+    previewPlayer.src = videoUrl;
+    previewPlayer.play().catch(() => {}); // autoplay may be blocked
+    downloadBtn.href = videoUrl;
+    downloadBtn.download = `${sourceName.replace(/\.[^.]+$/, '')}.mp4`;
+
+    progressContainer.classList.add('hidden');
+    videoPreviewContainer.classList.remove('hidden');
+    downloadBtn.click();
   }
 
   // 6. Console logger helper
@@ -284,7 +283,7 @@ document.addEventListener('DOMContentLoaded', () => {
   resetBtn.addEventListener('click', () => {
     // Clear video element
     if (previewPlayer) {
-      previewPlayer.src = '';
+      previewPlayer.removeAttribute('src');
       previewPlayer.load();
     }
 

@@ -1,302 +1,153 @@
+const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { pipeline } = require('stream/promises');
 const express = require('express');
 const multer = require('multer');
-const path = require('path');
-const fs = require('fs');
-const AdmZip = require('adm-zip');
-const { renderFrames } = require('./src/renderer');
-const { encodeVideo } = require('./src/encoder');
+const { loadTemplate } = require('./src/template');
+const { renderVideo } = require('./src/renderer');
+
+const PORT = process.env.PORT || 3000;
+const ON_VERCEL = Boolean(process.env.VERCEL);
+// Vercel rejects request bodies over 4.5 MB before they reach this app
+const MAX_UPLOAD_MB = ON_VERCEL ? 4 : 50;
+const RENDER_TIMEOUT_MS = (Number(process.env.RENDER_TIMEOUT_SECONDS) || (ON_VERCEL ? 285 : 1800)) * 1000;
+const MAX_WAITING = 2;
 
 const app = express();
-const PORT = process.env.PORT || 3000;
-
-// Setup directories
-const UPLOADS_DIR = path.join(__dirname, 'uploads');
-const TEMP_DIR = path.join(__dirname, 'temp');
-const VIDEOS_DIR = path.join(__dirname, 'public', 'videos');
-
-[UPLOADS_DIR, TEMP_DIR, VIDEOS_DIR].forEach(dir => {
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-});
-
-// Configure multer for file uploads
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, UPLOADS_DIR);
-  },
-  filename: (req, file, cb) => {
-    cb(null, `${Date.now()}-${file.originalname}`);
-  }
-});
-const upload = multer({ storage });
-
-// Serve static UI files
+app.disable('x-powered-by');
 app.use(express.static(path.join(__dirname, 'public')));
-app.use(express.json());
 
-// In-memory jobs store
-const jobs = new Map();
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_UPLOAD_MB * 1024 * 1024, files: 1, fields: 20, fieldSize: 10 * 1024 }
+}).single('file');
 
-function updateJobProgress(jobId, percent, message) {
-  const job = jobs.get(jobId);
-  if (!job) return;
-  job.progress = percent;
-  job.message = message;
-
-  job.sseClients.forEach(res => {
-    res.write(`data: ${JSON.stringify({ type: 'progress', percent, message })}\n\n`);
-  });
+function requireAccessKey(req, res, next) {
+  const expected = process.env.RENDER_ACCESS_KEY;
+  if (!expected) return next();
+  const hash = (value) => crypto.createHash('sha256').update(value).digest();
+  if (crypto.timingSafeEqual(hash(req.get('x-access-key') || ''), hash(expected))) return next();
+  res.status(401).json({ error: 'A valid access key is required.' });
 }
 
-function completeJob(jobId, videoUrl) {
-  const job = jobs.get(jobId);
-  if (!job) return;
-  job.status = 'completed';
-  job.videoUrl = videoUrl;
-
-  job.sseClients.forEach(res => {
-    res.write(`data: ${JSON.stringify({ type: 'done', videoUrl })}\n\n`);
-    res.end();
-  });
-
-  // Persist the job details briefly so client has time to establish SSE connection
-  setTimeout(() => {
-    jobs.delete(jobId);
-  }, 2 * 60 * 1000);
-}
-
-function failJob(jobId, errorMessage) {
-  const job = jobs.get(jobId);
-  if (!job) return;
-  job.status = 'failed';
-  job.error = errorMessage;
-
-  job.sseClients.forEach(res => {
-    res.write(`data: ${JSON.stringify({ type: 'error', message: errorMessage })}\n\n`);
-    res.end();
-  });
-
-  // Persist the job details briefly so client has time to establish SSE connection
-  setTimeout(() => {
-    jobs.delete(jobId);
-  }, 2 * 60 * 1000);
-}
-
-// REST API to upload HTML / ZIP and start job
-app.post('/api/generate', upload.single('file'), async (req, res) => {
-  try {
-    if (!req.file) {
-      return res.status(400).json({ error: 'No file uploaded' });
+function parseSettings(body) {
+  const number = (name, fallback, min, max) => {
+    if (body[name] === undefined || body[name] === '') return fallback;
+    const value = Number(body[name]);
+    if (!Number.isFinite(value) || value < min || value > max) {
+      throw new Error(`${name} must be a number from ${min} to ${max}.`);
     }
+    return value;
+  };
+  const even = (value) => 2 * Math.round(value / 2); // H.264 with yuv420p needs even dimensions
+  return {
+    width: even(number('width', 1920, 128, 3840)),
+    height: even(number('height', 1080, 128, 3840)),
+    duration: number('duration', 5, 0.1, 60),
+    fps: Math.round(number('fps', 30, 1, 60)),
+    deviceMode: body.deviceMode === 'mobile' ? 'mobile' : 'desktop',
+    quality: body.renderQuality === 'high' ? 'high' : 'fast',
+    hideSelectors: String(body.hideSelectors || '')
+  };
+}
 
-    const { filename, path: filePath, originalname } = req.file;
-    const width = parseInt(req.body.width, 10) || 1920;
-    const height = parseInt(req.body.height, 10) || 1080;
-    const duration = parseFloat(req.body.duration) || 5;
-    const fps = parseInt(req.body.fps, 10) || 30;
-    const deviceMode = req.body.deviceMode || 'desktop';
-    const renderQuality = req.body.renderQuality || 'fast';
-    const hideSelectors = req.body.hideSelectors || '';
+// One render at a time per instance: a browser plus FFmpeg nearly fills a 2 GB / 1 vCPU function.
+let lastRender = Promise.resolve();
+let activeRenders = 0;
 
-    // Calculate rendering vs target scaling dimensions for Fast render
-    let renderWidth = width;
-    let renderHeight = height;
-    if (renderQuality === 'fast') {
-      renderWidth = Math.round(width * 0.7);
-      renderHeight = Math.round(height * 0.7);
-    }
-
-    const jobId = `job-${Date.now()}`;
-
-    // Create job entry
-    jobs.set(jobId, {
-      id: jobId,
-      status: 'pending',
-      progress: 0,
-      message: 'Initializing...',
-      sseClients: []
-    });
-
-    // Start background processing
-    processHtmlToVideo(jobId, filePath, originalname, width, height, renderWidth, renderHeight, duration, fps, deviceMode, renderQuality, hideSelectors);
-
-    // Return jobId so frontend can subscribe
-    res.json({ jobId });
-  } catch (err) {
-    console.error('Error starting video generation:', err);
-    res.status(500).json({ error: 'Failed to start video generation process' });
-  }
+app.get('/api/health', (req, res) => {
+  res.json({ ok: true, maxUploadMb: MAX_UPLOAD_MB, accessKeyRequired: Boolean(process.env.RENDER_ACCESS_KEY) });
 });
 
-// SSE endpoint to subscribe to progress updates
-app.get('/api/progress/:jobId', (req, res) => {
-  const { jobId } = req.params;
-  const job = jobs.get(jobId);
-
-  if (!job) {
-    return res.status(404).json({ error: 'Job not found' });
+/**
+ * Renders the uploaded HTML/ZIP and answers on the same connection, because another
+ * request could reach a different instance that knows nothing about this render.
+ *
+ * The response is a stream: one JSON object per line, { type: 'progress' | 'error' | 'done' }.
+ * After the 'done' line come exactly `size` bytes of MP4 data.
+ */
+app.post('/api/generate', requireAccessKey, upload, async (req, res) => {
+  const deadline = Date.now() + RENDER_TIMEOUT_MS;
+  if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
+  if (!/\.(html?|zip)$/i.test(req.file.originalname)) {
+    return res.status(400).json({ error: 'Only .html and .zip files are supported.' });
   }
 
-  // Set headers for Server-Sent Events
+  let settings;
+  let template;
+  try {
+    settings = parseSettings(req.body);
+    template = loadTemplate(req.file.buffer, req.file.originalname);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+  if (activeRenders > MAX_WAITING) {
+    return res.status(503).json({ error: 'The server is busy with other renders. Please try again in a minute.' });
+  }
+
   res.writeHead(200, {
-    'Content-Type': 'text/event-stream',
-    'Cache-Control': 'no-cache',
-    'Connection': 'keep-alive',
-    'X-Accel-Buffering': 'no' // Prevent Nginx/Render proxy from buffering SSE progress updates
+    'Content-Type': 'application/octet-stream',
+    'Cache-Control': 'no-store, no-transform',
+    'X-Accel-Buffering': 'no'
   });
+  const send = (message) => res.write(JSON.stringify(message) + '\n');
+  const abort = new AbortController();
+  res.on('close', () => abort.abort());
 
-  // If the job has already finished before SSE was connected:
-  if (job.status === 'completed') {
-    res.write(`data: ${JSON.stringify({ type: 'done', videoUrl: job.videoUrl })}\n\n`);
-    res.end();
-    return;
-  }
-  if (job.status === 'failed') {
-    res.write(`data: ${JSON.stringify({ type: 'error', message: job.error })}\n\n`);
-    res.end();
-    return;
-  }
+  activeRenders++;
+  if (activeRenders > 1) send({ type: 'progress', percent: 0, message: 'Waiting for another render to finish...' });
+  const heartbeat = setInterval(() => send({ type: 'ping' }), 10000);
+  const previous = lastRender;
+  let release;
+  lastRender = new Promise((resolve) => { release = resolve; });
 
-  // Keep-alive heartbeat (reduced interval to keep sockets open on Render)
-  const keepAlive = setInterval(() => {
-    res.write(': keepalive\n\n');
-  }, 10000);
-
-  // Register client
-  job.sseClients.push(res);
-
-  // Send current state immediately
-  res.write(`data: ${JSON.stringify({ type: 'progress', percent: job.progress, message: job.message })}\n\n`);
-
-  req.on('close', () => {
-    clearInterval(keepAlive);
-    if (jobs.has(jobId)) {
-      const activeJob = jobs.get(jobId);
-      activeJob.sseClients = activeJob.sseClients.filter(c => c !== res);
-    }
-  });
-});
-
-// Explicit download endpoint to force correct attachment header naming
-app.get('/api/download/:filename', (req, res) => {
-  const { filename } = req.params;
-  const filePath = path.join(VIDEOS_DIR, filename);
-
-  if (fs.existsSync(filePath)) {
-    res.download(filePath, filename);
-  } else {
-    res.status(404).send('Video not found or expired.');
-  }
-});
-
-// Background process manager
-async function processHtmlToVideo(jobId, uploadedFilePath, originalName, targetWidth, targetHeight, renderWidth, renderHeight, duration, fps, deviceMode, renderQuality, hideSelectors) {
-  const jobTempDir = path.join(TEMP_DIR, jobId);
-  const framesDir = path.join(jobTempDir, 'frames');
-
+  let workDir;
   try {
-    fs.mkdirSync(framesDir, { recursive: true });
-
-    let entryHtmlPath = '';
-
-    if (originalName.endsWith('.zip')) {
-      updateJobProgress(jobId, 5, 'Extracting zip contents...');
-      const zip = new AdmZip(uploadedFilePath);
-      zip.extractAllTo(jobTempDir, true);
-
-      // Find index.html or first html file in extracted content
-      const findHtml = (dir) => {
-        const files = fs.readdirSync(dir);
-        // Look for index.html first
-        if (files.includes('index.html')) {
-          return path.join(dir, 'index.html');
-        }
-        // Fallback to first HTML file
-        for (const file of files) {
-          const fullPath = path.join(dir, file);
-          const stat = fs.statSync(fullPath);
-          if (stat.isDirectory()) {
-            const nested = findHtml(fullPath);
-            if (nested) return nested;
-          } else if (file.endsWith('.html')) {
-            return fullPath;
-          }
-        }
-        return null;
-      };
-
-      entryHtmlPath = findHtml(jobTempDir);
-      if (!entryHtmlPath) {
-        throw new Error('No HTML file found in ZIP archive.');
-      }
-    } else {
-      updateJobProgress(jobId, 5, 'Preparing HTML file...');
-      // Copy single HTML file to jobTempDir as index.html
-      entryHtmlPath = path.join(jobTempDir, 'index.html');
-      fs.copyFileSync(uploadedFilePath, entryHtmlPath);
-    }
-
-    updateJobProgress(jobId, 10, 'Opening Puppeteer render sandbox...');
-
-    // Render frames at scaled rendering dimensions
-    await renderFrames(entryHtmlPath, framesDir, renderWidth, renderHeight, duration, fps, deviceMode, renderQuality, hideSelectors, (percent, msg) => {
-      // Scale Puppeteer render progress to occupy 10% to 80% range of the total workflow
-      const overallPercent = Math.round(10 + percent * 0.7);
-      updateJobProgress(jobId, overallPercent, msg);
+    await previous;
+    workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'render-'));
+    const outputPath = path.join(workDir, 'video.mp4');
+    await renderVideo({
+      template,
+      settings,
+      outputPath,
+      deadline,
+      signal: abort.signal,
+      onProgress: (percent, message) => send({ type: 'progress', percent, message })
     });
-
-    updateJobProgress(jobId, 85, 'Initializing FFmpeg video encoder...');
-
-    const outputVideoFilename = `${jobId}.mp4`;
-    const outputVideoPath = path.join(VIDEOS_DIR, outputVideoFilename);
-
-    // Encode video and scale up to full target resolution in FFmpeg (instant upscaling)
-    await encodeVideo(framesDir, outputVideoPath, fps, targetWidth, targetHeight, renderQuality, (percent, msg) => {
-      // Scale FFmpeg progress to occupy 85% to 98% range of total workflow
-      const overallPercent = Math.round(85 + percent * 0.13);
-      updateJobProgress(jobId, overallPercent, msg);
-    });
-
-    updateJobProgress(jobId, 100, 'Video creation completed! Finalizing...');
-
-    // Clean up temporary job folder and uploaded file
-    try {
-      fs.rmSync(jobTempDir, { recursive: true, force: true });
-      fs.unlinkSync(uploadedFilePath);
-    } catch (cleanupErr) {
-      console.warn(`[Cleanup Warning] Failed to clean up temp files for ${jobId}:`, cleanupErr.message);
-    }
-
-    completeJob(jobId, `/videos/${outputVideoFilename}`);
-
+    clearInterval(heartbeat);
+    const { size } = await fs.promises.stat(outputPath);
+    send({ type: 'done', size });
+    await pipeline(fs.createReadStream(outputPath), res);
   } catch (err) {
-    console.error(`[Job Error] Job ${jobId} failed:`, err);
-
-    // Attempt cleanup on failure
-    try {
-      if (fs.existsSync(jobTempDir)) {
-        fs.rmSync(jobTempDir, { recursive: true, force: true });
-      }
-      if (fs.existsSync(uploadedFilePath)) {
-        fs.unlinkSync(uploadedFilePath);
-      }
-    } catch (cleanupErr) {
-      console.warn(`[Cleanup Warning] Failed to clean up temp files on job failure:`, cleanupErr.message);
+    if (!abort.signal.aborted) {
+      console.error('Render failed:', err);
+      send({ type: 'error', message: err.message || 'The video could not be created.' });
+      res.end();
     }
-
-    failJob(jobId, err.message || 'An unknown error occurred during video creation.');
+  } finally {
+    clearInterval(heartbeat);
+    if (workDir) await fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => {});
+    activeRenders--;
+    release();
   }
-}
+});
 
-// Start server if run directly
+app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
+
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err.code === 'LIMIT_FILE_SIZE') {
+    return res.status(413).json({ error: `The file is too large. The limit is ${MAX_UPLOAD_MB} MB.` });
+  }
+  if (err instanceof multer.MulterError) return res.status(400).json({ error: err.message });
+  console.error(err);
+  res.status(500).json({ error: 'Something went wrong on the server.' });
+});
+
 if (require.main === module) {
-  app.listen(PORT, () => {
-    console.log(`==================================================`);
-    console.log(` HTML-to-MP4 Video Generator Server running!`);
-    console.log(` URL: http://localhost:${PORT}`);
-    console.log(`==================================================`);
-  });
+  app.listen(PORT, () => console.log(`HTML to MP4 is running at http://localhost:${PORT}`));
 }
 
 module.exports = app;

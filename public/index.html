@@ -36,7 +36,7 @@
           <div class="form-group">
             <label class="form-label">Upload Template</label>
             <div id="dropzone" class="upload-dropzone">
-              <input type="file" id="file-input" name="file" accept=".html,.zip" required>
+              <input type="file" id="file-input" name="file" accept=".html,.htm,.zip" required>
               <div class="dropzone-content">
                 <svg class="upload-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
@@ -204,13 +204,12 @@
         <div id="video-preview-container" class="video-preview-container hidden">
           <div class="player-wrapper">
             <video id="preview-player" autoplay loop muted playsinline preload="auto">
-              <source id="preview-source" src="" type="video/mp4">
               Your browser does not support the video tag.
             </video>
           </div>
 
           <div class="action-buttons-group">
-            <a id="download-btn" href="" download class="btn-success">
+            <a id="download-btn" download class="btn-success">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
                 <polyline points="7 10 12 15 17 10"></polyline>

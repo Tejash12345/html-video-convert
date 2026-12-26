@@ -1,336 +1,189 @@
-const puppeteer = require('puppeteer');
-const path = require('path');
+const puppeteer = require('puppeteer-core');
 const fs = require('fs');
+const { startEncoder } = require('./encoder');
+const { startSandboxProxy, TEMPLATE_ORIGIN } = require('./sandbox-proxy');
+const installVirtualTime = require('./virtual-time');
 
-/**
- * Detects standard browser executables globally installed on Windows.
- */
-function findChromeExecutable() {
-  if (process.platform !== 'win32') return null;
-
-  const paths = [
+const BROWSER_PATHS = {
+  win32: [
     'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
     'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
     'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
     'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
-  ];
+  ],
+  darwin: ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'],
+  linux: ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome-stable', '/usr/bin/google-chrome']
+};
 
-  for (const p of paths) {
-    if (fs.existsSync(p)) {
-      return p;
-    }
+// Flags from @sparticuz/chromium that would weaken the page sandbox described in sandbox-proxy.js.
+const UNSAFE_FLAGS = ['--disable-web-security', '--allow-running-insecure-content'];
+
+async function findBrowser() {
+  const installed = process.env.CHROME_PATH || (BROWSER_PATHS[process.platform] || []).find((p) => fs.existsSync(p));
+  if (installed) {
+    // Reading every frame back from a GPU is slower than drawing it in software
+    const args = ['--disable-gpu', '--enable-unsafe-swiftshader'];
+    if (process.platform === 'linux') args.push('--no-sandbox'); // Chrome's sandbox does not start in most containers
+    return { executablePath: installed, args };
   }
-  return null;
+
+  if (process.platform === 'linux') {
+    const { default: chromium } = await import('@sparticuz/chromium');
+    const executablePath = await chromium.executablePath();
+    return { executablePath, args: chromium.args.filter((arg) => !UNSAFE_FLAGS.includes(arg)) };
+  }
+  throw new Error('No Chrome or Chromium found. Install Chrome or set CHROME_PATH.');
 }
 
-let globalBrowser = null;
-
-/**
- * Reuses a single running Chrome browser instance across requests.
- * This completely eliminates the 20-second browser startup delay per video render!
- */
-async function getBrowser() {
-  if (globalBrowser && globalBrowser.connected) {
-    return globalBrowser;
+async function launchBrowser(proxyUrl) {
+  const { executablePath, args } = await findBrowser();
+  // The browser runs untrusted pages, so it only gets the variables it needs, never secrets.
+  const env = {};
+  for (const name of ['PATH', 'HOME', 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'LOCALAPPDATA', 'USERPROFILE', 'LANG',
+    'LD_LIBRARY_PATH', 'FONTCONFIG_PATH']) {
+    if (process.env[name]) env[name] = process.env[name];
   }
 
-  const executablePath = findChromeExecutable();
-  globalBrowser = await puppeteer.launch({
-    headless: true,
-    executablePath: executablePath || undefined,
+  return puppeteer.launch({
+    executablePath,
+    env,
+    headless: 'shell',
+    protocolTimeout: 60000,
     args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-web-security',
-      '--allow-file-access-from-files',
-      '--disable-gpu',
+      ...args,
+      `--proxy-server=${proxyUrl}`,
+      '--proxy-bypass-list=<-loopback>', // send localhost through the proxy too
+      '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1', // no DNS outside the proxy
+      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+      '--webrtc-ip-handling-policy=disable_non_proxied_udp',
       '--disable-dev-shm-usage',
-      '--no-first-run',
-      '--disable-background-networking',
       '--disable-background-timer-throttling',
-      '--disable-backgrounding-occluded-windows',
-      '--disable-breakpad',
-      '--disable-client-side-phishing-detection',
-      '--disable-default-apps',
-      '--disable-hang-monitor',
-      '--disable-ipc-flooding-protection',
-      '--disable-popup-blocking',
-      '--disable-prompt-on-repost',
       '--disable-renderer-backgrounding',
-      '--js-flags="--max-old-space-size=256"',
-      '--disable-extensions',
+      '--hide-scrollbars',
       '--mute-audio'
     ]
   });
+}
 
-  return globalBrowser;
+function viewportFor({ width, height, deviceMode, quality }) {
+  // "fast" renders at 0.7x and lets FFmpeg scale the frames up
+  const scale = quality === 'fast' ? 0.7 : 1;
+  const w = Math.round(width * scale);
+  const h = Math.round(height * scale);
+  if (deviceMode !== 'mobile') return { width: w, height: h, deviceScaleFactor: 1 };
+  const cssWidth = h > w ? 360 : 640;
+  return {
+    width: cssWidth,
+    height: Math.round(cssWidth * (h / w)),
+    deviceScaleFactor: w / cssWidth,
+    isMobile: true,
+    hasTouch: true
+  };
 }
 
 /**
- * Renders an HTML page frame-by-frame by advancing time deterministically
- * and capturing screenshots.
- * 
- * @param {string} htmlPath Path to index.html to render
- * @param {string} outputDir Directory where frames will be saved
- * @param {number} width Resolution width
- * @param {number} height Resolution height
- * @param {number} duration Video duration in seconds
- * @param {number} fps Frames per second
- * @param {string} deviceMode 'desktop' or 'mobile' layout simulation
- * @param {function} onProgress Progress callback: (percent, message) => {}
+ * Renders a template (see template.js) to an MP4 file, one frame at a time.
+ *
+ * settings: { width, height, duration, fps, deviceMode, quality, hideSelectors }
+ * deadline: Date.now() value after which the render is abandoned
+ * signal: AbortSignal that stops the render, e.g. when the client goes away
  */
-async function renderFrames(htmlPath, outputDir, width, height, duration, fps, deviceMode, renderQuality, hideSelectors, onProgress) {
-  const browser = await getBrowser();
-  
-  let page = null;
+async function renderVideo({ template, settings, outputPath, deadline, signal, onProgress }) {
+  const { width, height, duration, fps, deviceMode, quality, hideSelectors } = settings;
+  const tooSlow = (detail) => new Error(
+    `This render does not fit in the time limit${detail}. Try a shorter duration, fewer FPS, a smaller resolution or Fast quality.`
+  );
+
+  let proxy;
+  let browser;
+  let encoder;
+  let stopReason = null;
+  const stop = (reason) => {
+    stopReason ||= reason;
+    // Ends whatever the render is waiting for
+    encoder?.kill();
+    browser?.close().catch(() => {});
+  };
+  const onAbort = () => stop(new Error('Cancelled.'));
+  signal.addEventListener('abort', onAbort);
+  const timer = setTimeout(() => stop(tooSlow('')), Math.max(0, deadline - Date.now()));
+  const check = () => { if (stopReason) throw stopReason; };
+
   try {
-    page = await browser.newPage();
+    if (signal.aborted) onAbort();
+    check();
+    onProgress(2, 'Starting browser...');
+    proxy = await startSandboxProxy(template);
+    browser = await launchBrowser(proxy.url);
+    check();
 
-    let viewportWidth = width;
-    let viewportHeight = height;
-    let scaleFactor = 1; // Native pixel-to-pixel scale factor for desktop (prevents 4K memory spikes on 512MB RAM)
-
-    // Simulate mobile viewport size while maintaining high-resolution output using deviceScaleFactor
+    const page = await browser.newPage();
+    page.on('dialog', (dialog) => dialog.dismiss().catch(() => {})); // alert() would block forever
     if (deviceMode === 'mobile') {
-      await page.setUserAgent('Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36');
-      if (height > width) {
-        // Portrait mobile aspect ratio mapping to a base width of 360px
-        viewportWidth = 360;
-        viewportHeight = Math.round(360 * (height / width));
-        scaleFactor = width / 360;
-      } else {
-        // Landscape mobile aspect ratio mapping to a base width of 640px
-        viewportWidth = 640;
-        viewportHeight = Math.round(640 * (height / width));
-        scaleFactor = width / 640;
-      }
+      await page.setUserAgent({
+        userAgent: 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36'
+      });
     }
+    await page.setViewport(viewportFor(settings));
+    await page.evaluateOnNewDocument(installVirtualTime);
 
-    await page.setViewport({
-      width: viewportWidth,
-      height: viewportHeight,
-      deviceScaleFactor: scaleFactor,
-      isMobile: deviceMode === 'mobile',
-      hasTouch: deviceMode === 'mobile'
+    onProgress(5, 'Loading HTML page...');
+    const entryUrl = `${TEMPLATE_ORIGIN}/${template.entry.split('/').map(encodeURIComponent).join('/')}`;
+    await page.goto(entryUrl, { waitUntil: 'load', timeout: 30000 }).catch((err) => {
+      check();
+      if (err.name !== 'TimeoutError') throw err;
+      onProgress(6, 'Some resources are still loading after 30 s, continuing without them...');
     });
 
-    // Inject time mocking script before page loads
-    await page.evaluateOnNewDocument(() => {
-      let currentTime = 0;
-      let timerIdCounter = 0;
-      const timers = new Map();
-      const rafCallbacks = new Map();
-      let rafIdCounter = 0;
-      let lastElementCount = 0;
-      let animatedElements = [];
-
-      // Intercept and override Date.now and performance.now
-      window.performance = window.performance || {};
-      window.performance.now = () => currentTime;
-      Date.now = () => currentTime;
-
-      // Mock requestAnimationFrame
-      window.requestAnimationFrame = (cb) => {
-        rafIdCounter++;
-        rafCallbacks.set(rafIdCounter, cb);
-        return rafIdCounter;
-      };
-
-      window.cancelAnimationFrame = (id) => {
-        rafCallbacks.delete(id);
-      };
-
-      // Mock setTimeout
-      window.setTimeout = (callback, delay = 0, ...args) => {
-        timerIdCounter++;
-        timers.set(timerIdCounter, {
-          callback,
-          triggerTime: currentTime + delay,
-          args,
-          type: 'timeout'
-        });
-        return timerIdCounter;
-      };
-
-      window.clearTimeout = (id) => {
-        timers.delete(id);
-      };
-
-      // Mock setInterval
-      window.setInterval = (callback, delay = 0, ...args) => {
-        timerIdCounter++;
-        timers.set(timerIdCounter, {
-          callback,
-          delay,
-          triggerTime: currentTime + delay,
-          args,
-          type: 'interval'
-        });
-        return timerIdCounter;
-      };
-
-      window.clearInterval = (id) => {
-        timers.delete(id);
-      };
-
-      // Injected time advancement controller
-      window.__advanceTime__ = (ms) => {
-        const targetTime = currentTime + ms;
-
-        // Process scheduled timers in chronological order
-        while (true) {
-          let nextTimer = null;
-          let nextTimerId = null;
-
-          for (const [id, timer] of timers.entries()) {
-            if (timer.triggerTime <= targetTime && (nextTimer === null || timer.triggerTime < nextTimer.triggerTime)) {
-              nextTimer = timer;
-              nextTimerId = id;
-            }
-          }
-
-          if (!nextTimer) break;
-
-          // Advance virtual clock to trigger time
-          currentTime = nextTimer.triggerTime;
-
-          // Execute timer callback
-          try {
-            nextTimer.callback(...nextTimer.args);
-          } catch (e) {
-            console.error('[Mock Timer Error]', e);
-          }
-
-          if (nextTimer.type === 'interval') {
-            nextTimer.triggerTime = currentTime + nextTimer.delay;
-          } else {
-            timers.delete(nextTimerId);
-          }
-        }
-
-        // Set virtual time to final target
-        currentTime = targetTime;
-
-        // Trigger animation frames
-        const currentRafCallbacks = Array.from(rafCallbacks.entries());
-        rafCallbacks.clear();
-        for (const [id, cb] of currentRafCallbacks) {
-          try {
-            cb(currentTime);
-          } catch (e) {
-            console.error('[Mock RAF Error]', e);
-          }
-        }
-
-        // Advance Web Animations API
-        if (document.getAnimations) {
-          document.getAnimations().forEach(anim => {
-            try {
-              anim.pause();
-              anim.currentTime = currentTime;
-            } catch (err) {
-              // Ignore animation control issues
-            }
-          });
-        }
-
-        // Pause and seek CSS Keyframe animations (via negative delay) with element caching for 90% speedup
-        const currentElements = document.querySelectorAll('*');
-        if (currentElements.length !== lastElementCount) {
-          lastElementCount = currentElements.length;
-          animatedElements = [];
-          currentElements.forEach(el => {
-            try {
-              const style = window.getComputedStyle(el);
-              if (style.animationName && style.animationName !== 'none') {
-                animatedElements.push(el);
-              }
-            } catch (err) {}
-          });
-        }
-
-        animatedElements.forEach(el => {
-          try {
-            el.style.animationPlayState = 'paused';
-            el.style.animationDelay = `-${currentTime / 1000}s`;
-          } catch (err) {}
-        });
-      };
-    });
-
-    // Navigate to page using local file URL scheme
-    const fileUrl = `file://${path.resolve(htmlPath).replace(/\\/g, '/')}`;
-    if (onProgress) onProgress(0, 'Loading HTML page...');
-    
-    await page.goto(fileUrl, { waitUntil: 'load', timeout: 60000 });
-
-    // Inject CSS for text rendering optimization and hiding specified selectors
-    let cssInjection = `
-      * {
-        -webkit-font-smoothing: antialiased !important;
-        -moz-osx-font-smoothing: grayscale !important;
-        text-rendering: optimizeLegibility !important;
-      }
-    `;
-    if (hideSelectors && hideSelectors.trim()) {
-      cssInjection += `\n${hideSelectors} { display: none !important; visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; }`;
+    let css = '* { -webkit-font-smoothing: antialiased !important; text-rendering: optimizeLegibility !important; }';
+    if (hideSelectors.trim()) {
+      css += `\n${hideSelectors} { display: none !important; }`;
     }
-    await page.addStyleTag({ content: cssInjection });
+    await page.addStyleTag({ content: css });
 
-    // Allow static image loading and font face rendering to finish (reduced buffer for speed)
-    await new Promise(resolve => setTimeout(resolve, 400));
+    // Let web fonts and images settle (in real time; the page's own clock stands still)
+    await Promise.race([
+      page.evaluate(() => document.fonts.ready.then(() => true)),
+      new Promise((resolve) => setTimeout(resolve, 5000))
+    ]);
+    await new Promise((resolve) => setTimeout(resolve, 300));
 
-    const totalFrames = Math.ceil(duration * fps);
-    const frameDurationMs = 1000 / fps;
+    encoder = startEncoder({ outputPath, fps, width, height, quality });
+    const totalFrames = Math.max(1, Math.round(duration * fps));
+    const startedAt = Date.now();
 
     for (let frame = 1; frame <= totalFrames; frame++) {
-      // For all frames after the first, step the clocks forward
-      if (frame > 1) {
-        await page.evaluate((ms) => {
-          window.__advanceTime__(ms);
-        }, frameDurationMs);
+      check();
+      await page.evaluate((ms) => window.__advanceTime__(ms), frame === 1 ? 0 : 1000 / fps);
+      const image = await page.screenshot({ type: 'jpeg', quality: quality === 'high' ? 95 : 80, optimizeForSpeed: true });
+      await encoder.writeFrame(image);
+
+      const elapsed = Date.now() - startedAt;
+      const needed = (elapsed / frame) * totalFrames;
+      // Give up early instead of burning CPU quota on a render that cannot finish
+      if (elapsed > 15000 && startedAt + needed > deadline + 0.15 * needed) {
+        throw tooSlow(` (it needs about ${Math.round(needed / 1000)} s)`);
       }
-
-      // Capture frame using standard memory-safe page.screenshot
-      const isHigh = renderQuality === 'high';
-      const screenshotOptions = {
-        type: 'jpeg',
-        quality: isHigh ? 95 : 80
-      };
-
-      const buffer = await page.screenshot(screenshotOptions);
-
-      const frameFilename = `frame_${String(frame).padStart(4, '0')}.jpg`;
-      const framePath = path.join(outputDir, frameFilename);
-
-      // Write to disk and await completion to prevent memory accumulation in RAM
-      await fs.promises.writeFile(framePath, buffer);
-
-      // Periodically trigger Node garbage collection to keep RAM below 512MB
-      if (frame % 15 === 0) {
-        if (global.gc) {
-          global.gc();
-        }
-      }
-
-      const percent = Math.round((frame / totalFrames) * 100);
-      if (onProgress) {
-        onProgress(percent, `Rendered frame ${frame}/${totalFrames} (${percent}%)`);
-      }
+      onProgress(8 + Math.round((frame / totalFrames) * 88), `Rendered frame ${frame}/${totalFrames}`);
     }
+
+    onProgress(97, 'Finishing video...');
+    await encoder.finish();
+    encoder = null;
+    check();
+  } catch (err) {
+    if (stopReason) throw stopReason;
+    if (err.name === 'ProtocolError' && /timed out/.test(err.message)) {
+      throw new Error('The page stopped responding while it was being rendered.');
+    }
+    throw err;
   } finally {
-    if (page) {
-      try {
-        await page.close();
-      } catch (err) {}
-    }
-    if (globalBrowser) {
-      try {
-        await globalBrowser.close();
-      } catch (err) {}
-      globalBrowser = null;
-    }
+    clearTimeout(timer);
+    signal.removeEventListener('abort', onAbort);
+    await encoder?.kill();
+    await browser?.close().catch(() => {});
+    proxy?.close();
   }
 }
 
-module.exports = { renderFrames };
+module.exports = { renderVideo };

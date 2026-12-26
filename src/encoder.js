@@ -1,97 +1,82 @@
-const ffmpegInstaller = require('@ffmpeg-installer/ffmpeg');
-const ffmpeg = require('fluent-ffmpeg');
-const path = require('path');
+const { spawn } = require('child_process');
 const fs = require('fs');
+const os = require('os');
+const path = require('path');
 
-// Configure fluent-ffmpeg path (supports Render Linux system FFmpeg & Windows static fallback)
-if (process.platform === 'win32') {
-  ffmpeg.setFfmpegPath(ffmpegInstaller.path);
-} else {
-  const globalFfmpegPaths = ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg'];
-  let foundGlobal = false;
-  for (const p of globalFfmpegPaths) {
-    if (fs.existsSync(p)) {
-      ffmpeg.setFfmpegPath(p);
-      foundGlobal = true;
-      console.log(`[Encoder] Using system FFmpeg path: ${p}`);
-      break;
+let ffmpegPath = null;
+
+function findFfmpeg() {
+  if (ffmpegPath) return ffmpegPath;
+  ffmpegPath = ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg'].find((p) => fs.existsSync(p));
+  if (!ffmpegPath) {
+    ffmpegPath = require('@ffmpeg-installer/ffmpeg').path;
+    if (process.platform !== 'win32') {
+      try {
+        fs.accessSync(ffmpegPath, fs.constants.X_OK);
+      } catch {
+        // The deployed bundle is read-only, so a lost executable bit can only be fixed on a copy.
+        const copy = path.join(os.tmpdir(), 'ffmpeg');
+        fs.copyFileSync(ffmpegPath, copy);
+        fs.chmodSync(copy, 0o755);
+        ffmpegPath = copy;
+      }
     }
   }
-  if (!foundGlobal) {
-    ffmpeg.setFfmpegPath(ffmpegInstaller.path);
-  }
+  return ffmpegPath;
 }
 
 /**
- * Combines rendered frame images into an MP4 video.
- * 
- * @param {string} framesDir Directory containing the frame images (e.g. frame_0001.png)
- * @param {string} outputPath Target path for the MP4 video output
- * @param {number} fps Output frame rate (FPS)
- * @param {number} targetWidth Output scaling width
- * @param {number} targetHeight Output scaling height
- * @param {function} onProgress Progress callback: (percent, message) => {}
+ * Starts FFmpeg reading JPEG frames from stdin, so frames never pile up on disk
+ * (a 60 s / 60 fps render would not fit in the 500 MB /tmp of a Vercel Function).
+ *
+ * Returns { writeFrame, finish, kill }.
  */
-function encodeVideo(framesDir, outputPath, fps, targetWidth, targetHeight, renderQuality, onProgress) {
-  return new Promise((resolve, reject) => {
-    let totalFrames = 0;
-    let extension = 'jpg';
-    try {
-      const files = fs.readdirSync(framesDir);
-      const frameFiles = files.filter(f => f.startsWith('frame_'));
-      if (frameFiles.length > 0) {
-        extension = frameFiles[0].split('.').pop();
-      }
-      totalFrames = frameFiles.filter(f => f.endsWith(`.${extension}`)).length;
-    } catch (e) {
-      console.warn('[Encoder] Failed to determine frame count:', e.message);
-    }
+function startEncoder({ outputPath, fps, width, height, quality }) {
+  const high = quality === 'high';
+  const args = [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'image2pipe', '-c:v', 'mjpeg', '-framerate', String(fps), '-i', 'pipe:0',
+    // Players assume BT.709 for HD video, while JPEG frames are BT.601 full range.
+    '-vf', `scale=${width}:${height}:flags=lanczos:in_color_matrix=bt601:out_color_matrix=bt709:in_range=pc:out_range=tv`,
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+    '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+    '-crf', high ? '12' : '18',
+    '-preset', high ? 'medium' : 'ultrafast',
+    '-threads', '1', // keeps memory use low on small instances
+    '-movflags', '+faststart',
+    outputPath
+  ];
 
-    if (totalFrames === 0) {
-      return reject(new Error('No frame images found to encode.'));
-    }
+  const child = spawn(findFfmpeg(), args, { stdio: ['pipe', 'ignore', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-2000); });
+  child.stdin.on('error', () => {}); // reported through the exit code
 
-    const isHighQuality = renderQuality === 'high';
-    const crfValue = isHighQuality ? '12' : '18';
-    const presetValue = isHighQuality ? 'medium' : 'ultrafast';
-
-    ffmpeg()
-      .input(path.join(framesDir, `frame_%04d.${extension}`))
-      .inputFPS(fps)
-      .output(outputPath)
-      .outputFPS(fps)
-      .videoCodec('libx264')
-      .videoFilters(`scale=${targetWidth}:${targetHeight}:flags=lanczos`)
-      .outputOptions([
-        '-pix_fmt yuv420p',  // Standard pixel format for maximum browser compatibility
-        `-crf ${crfValue}`,   // Visually lossless for high quality (12) vs standard (18)
-        `-preset ${presetValue}`, // Speed vs compression efficiency preset
-        '-threads 1'         // Limit to 1 CPU thread to prevent memory allocation spikes in container
-      ])
-      .on('start', (commandLine) => {
-        console.log('[FFmpeg Command]:', commandLine);
-        if (onProgress) onProgress(0, 'Initializing video compiler...');
-      })
-      .on('progress', (progress) => {
-        if (progress.frames && totalFrames > 0) {
-          const percent = Math.min(Math.round((progress.frames / totalFrames) * 100), 100);
-          if (onProgress) {
-            onProgress(percent, `Compiling frame ${progress.frames}/${totalFrames} (${percent}%)`);
-          }
-        } else {
-          if (onProgress) onProgress(50, 'Compiling video...');
-        }
-      })
-      .on('end', () => {
-        if (onProgress) onProgress(100, 'Video compilation finished!');
-        resolve();
-      })
-      .on('error', (err) => {
-        console.error('[FFmpeg Error]:', err);
-        reject(new Error(`Encoding process failed: ${err.message}`));
-      })
-      .run();
+  const exited = new Promise((resolve, reject) => {
+    child.on('error', (err) => reject(new Error(`FFmpeg could not start: ${err.message}`)));
+    child.on('close', (code) => {
+      if (code === 0) return resolve();
+      console.error('[FFmpeg]', stderr);
+      reject(new Error('Video encoding failed.'));
+    });
   });
+  exited.catch(() => {}); // handled by whoever awaits it below
+
+  return {
+    async writeFrame(buffer) {
+      if (!child.stdin.write(buffer)) {
+        await Promise.race([new Promise((resolve) => child.stdin.once('drain', resolve)), exited]);
+      }
+    },
+    finish() {
+      child.stdin.end();
+      return exited;
+    },
+    kill() {
+      child.kill('SIGKILL');
+      return exited.catch(() => {});
+    }
+  };
 }
 
-module.exports = { encodeVideo };
+module.exports = { startEncoder };

@@ -2,6 +2,8 @@ node_modules/
 uploads/
 temp/
 public/videos/*.mp4
-.env
+.env*
+!.env.example
+.vercel
 .cache/
 .DS_Store
