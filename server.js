@@ -26,7 +26,13 @@ const upload = multer({
 
 function requireAccessKey(req, res, next) {
   const expected = process.env.RENDER_ACCESS_KEY;
-  if (!expected) return next();
+  if (!expected) {
+    // A public render endpoint can use up the whole Vercel account's quota, so production stays closed until a key is set.
+    if (process.env.VERCEL_ENV === 'production') {
+      return res.status(503).json({ error: 'Rendering is turned off until RENDER_ACCESS_KEY is set in the Vercel project settings.' });
+    }
+    return next();
+  }
   const hash = (value) => crypto.createHash('sha256').update(value).digest();
   if (crypto.timingSafeEqual(hash(req.get('x-access-key') || ''), hash(expected))) return next();
   res.status(401).json({ error: 'A valid access key is required.' });
