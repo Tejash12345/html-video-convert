@@ -75,7 +75,12 @@ async function forwardHttp(url, req, res) {
   const upstream = http.request(
     { host: address, port: 80, method: req.method, path: url.pathname + url.search, headers, timeout: CONNECT_TIMEOUT_MS },
     (upstreamRes) => {
-      res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
+      try {
+        res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
+      } catch { // Node accepts replies that it refuses to send on, such as status 000
+        upstreamRes.destroy();
+        return res.destroy();
+      }
       upstreamRes.pipe(res);
       upstreamRes.on('error', () => res.destroy());
     }

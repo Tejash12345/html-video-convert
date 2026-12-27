@@ -123,6 +123,7 @@ app.post('/api/generate', requireAccessKey, upload, async (req, res) => {
   if (!(await availableFormats()).includes(settings.format)) {
     return res.status(400).json({ error: `This server cannot create ${settings.format.toUpperCase()} files.` });
   }
+  if (res.destroyed) return; // cancelled meanwhile, so 'close' below would never come
   if (activeRenders > MAX_WAITING) {
     return res.status(503).json({ error: 'The server is busy with other renders. Please try again in a minute.' });
   }
@@ -145,7 +146,10 @@ app.post('/api/generate', requireAccessKey, upload, async (req, res) => {
 
   let workDir;
   try {
-    await previous;
+    // A cancelled request gives its place back at once, also while it is still waiting.
+    // Not resolved with the event: that leads to the uploaded file, which would stay in memory until `previous` ends.
+    await Promise.race([previous, new Promise((resolve) => abort.signal.addEventListener('abort', () => resolve(), { once: true }))]);
+    abort.signal.throwIfAborted();
     workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'render-'));
     const outputPath = path.join(workDir, `video.${settings.format}`);
     await renderVideo({
@@ -170,7 +174,7 @@ app.post('/api/generate', requireAccessKey, upload, async (req, res) => {
     clearInterval(heartbeat);
     if (workDir) await fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => {});
     activeRenders--;
-    release();
+    previous.then(release); // the render before this one may still be running
   }
 });
 

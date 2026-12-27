@@ -25,6 +25,7 @@ let server = {
 
 // The open project. `file` is only set for ZIP files, which have no editable code.
 let project = { name: 'video', template: null, html: '', file: null, madeWithAi: false, shared: false, settings: { ...DEFAULTS } };
+let ownProject = null; // the visitor's saved project, while a shared page is open that will take its place
 let currentVideo = null;
 let rendering = null; // AbortController of the running render
 
@@ -253,10 +254,10 @@ const editor = new CodeEditor($('code-editor'), (html) => {
   saveSoon();
 });
 
-function openProject(next, { tab } = {}) {
+function openProject(next, { tab, onUndo } = {}) {
   const previous = project;
   const replacesWork = previous.edited && next !== previous;
-  project = { name: 'video', template: null, html: '', file: null, madeWithAi: false, shared: false, edited: false, ...next };
+  project = { id: Date.now(), name: 'video', template: null, html: '', file: null, madeWithAi: false, shared: false, edited: false, ...next };
   project.settings = { ...DEFAULTS, ...next.settings };
   refreshPreviewSoon.cancel();
   preview.pause();
@@ -272,8 +273,30 @@ function openProject(next, { tab } = {}) {
   if (!currentVideo) $('player').replaceChildren(); // its sample belongs to the last template
   refreshPreview({ fromStart: true });
   // A shared page only replaces the project saved in this browser once it is changed
-  if (!project.shared) saveSoon();
-  if (replacesWork) toast('Your last project was replaced.', { label: 'Undo', run: () => openProject(previous) });
+  if (!project.shared || project.edited) saveSoon();
+  if (replacesWork) {
+    toast('Your last project was replaced.', { label: 'Undo', run: () => {
+      const undone = project;
+      openProject(previous);
+      onUndo?.(undone);
+    } });
+  }
+}
+
+function takeBackOwn(own) {
+  if (ownProject === own) ownProject = null; // it was not moved yet; what is kept may be yet another project
+  else store.restoreOwn(own).catch(() => {});
+}
+
+/** Offers the visitor's project that a shared page took, or will take, the place of. */
+function offerOwn(own, options) {
+  toast('Your own last project is still here.', { label: 'Open it', run: () => {
+    takeBackOwn(own);
+    openProject(own, { onUndo: (undone) => {
+      ownProject = undone;
+      offerOwn(undone, options);
+    } });
+  } }, options);
 }
 
 const markEdited = () => { project.edited = true; };
@@ -331,7 +354,7 @@ window.addEventListener('drop', (event) => {
   openFile(event.dataTransfer.files[0]);
 });
 
-const fileName = () => project.name.replace(/[\\/:*?"<>|]+/g, '-').trim() || 'video';
+const fileName = (name = project.name) => name.replace(/[\\/:*?"<>|]+/g, '-').trim() || 'video';
 
 function download(blob, name) {
   const link = h('a', { href: URL.createObjectURL(blob), download: name });
@@ -348,10 +371,13 @@ for (const save of document.querySelectorAll('.save-html')) {
 
 const saveSoon = debounce(async () => {
   if (location.search) history.replaceState(null, '', '/'); // from here on this is the visitor's own copy
+  const own = ownProject;
+  ownProject = null; // before the save ends, because "Open it" and Undo may set it meanwhile
   try {
-    await store.saveProject(project);
+    await store.saveProject(project, own);
     $('save-state').textContent = 'Saved in this browser';
   } catch {
+    ownProject ||= own;
     $('save-state').textContent = 'Not saved: browser storage is off or full';
   }
 }, 500);
@@ -881,7 +907,10 @@ for (const close of document.querySelectorAll('.dialog-close')) {
 /* Keyboard */
 
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !document.querySelector('dialog[open]')) return render();
+  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !document.querySelector('dialog[open]')) {
+    if (event.target.type === 'number') event.target.blur(); // applies the number typed so far
+    return render();
+  }
   const busy = event.target.closest('button, input:not(#scrubber), textarea, a, summary, video, dialog');
   if (event.key === ' ' && !busy && bench.dataset.view === 'preview' && !project.file) {
     event.preventDefault();
@@ -904,7 +933,17 @@ async function start() {
   // A page that did not get as far as its first frame last time may have frozen the browser
   const froze = Boolean(localStorage.getItem('previewStarting'));
   const saved = await store.loadProject().catch(() => null);
+  let kept = await store.loadOwn().catch(() => null);
+  if (kept?.id && kept.id === saved?.id) { // work on it went on in another tab, so the kept copy is an old one
+    kept = null;
+    store.restoreOwn(saved).catch(() => {});
+  }
   const sharedId = new URLSearchParams(location.search).get('s');
+  // Only one project is kept: untouched templates give way first, then changed shared pages
+  const untouched = ({ template, edited }) => template && !edited;
+  const own = saved && (!kept || untouched(kept) || !(saved.shared || untouched(saved))) ? saved : kept;
+  // Set before the shared page is there, because a click on a template meanwhile is saved too
+  if (sharedId && own === saved) ownProject = saved;
   try {
     if (sharedId) await openShared(sharedId);
   } catch (err) {
@@ -913,9 +952,11 @@ async function start() {
   }
 
   if (project.shared) {
-    if (saved) toast('Your own last project is still here.', { label: 'Open it', run: () => openProject(saved) }, { stay: true });
+    if (own) offerOwn(own, { stay: true });
   } else if (saved) {
+    if (sharedId && own === saved) takeBackOwn(saved);
     openProject(saved);
+    if (kept && !sharedId) offerOwn(kept); // with a link that did not work, its message comes first
   } else {
     return openTemplate(TEMPLATES[0]);
   }

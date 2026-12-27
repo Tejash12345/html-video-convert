@@ -1,4 +1,5 @@
-// Keeps the last project and the latest videos in this browser (IndexedDB, because videos are large files).
+// Keeps the last project, the one that a shared page took the place of, and the latest videos in this browser
+// (IndexedDB, because videos are large files).
 
 const KEEP_VIDEOS = 5;
 let database = null;
@@ -27,7 +28,19 @@ async function run(storeName, mode, action) {
 }
 
 export const loadProject = () => run('project', 'readonly', (store) => store.get('last'));
-export const saveProject = (project) => run('project', 'readwrite', (store) => store.put(project, 'last'));
+export const loadOwn = () => run('project', 'readonly', (store) => store.get('own'));
+
+/** `own` is the project that a shared page takes the place of. It is kept next to the last one. */
+export const saveProject = (project, own) => run('project', 'readwrite', (store) => {
+  if (own) store.put(own, 'own');
+  return store.put(project, 'last');
+});
+
+/** Makes the project that was kept the last one again. */
+export const restoreOwn = (own) => run('project', 'readwrite', (store) => {
+  store.delete('own');
+  return store.put(own, 'last');
+});
 
 /** Newest first. */
 export async function listVideos() {
